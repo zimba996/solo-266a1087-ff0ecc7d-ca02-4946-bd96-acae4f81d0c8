@@ -19,7 +19,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.lease import LeaseError, LeaseManager  # noqa: E402
-from app.storage import BlockStore  # noqa: E402
+from app.storage import BlockConflict, BlockStore, BlockWrite, BlocksMissing  # noqa: E402
 
 
 class FakeClock:
@@ -213,6 +213,253 @@ class TwoPhaseWriteFlowTests(unittest.TestCase):
         self.assertIsNone(self.store.read_latest("blk"))
         block_dir = os.path.join(self.store.blocks_dir, "blk")
         self.assertFalse(os.path.exists(block_dir))
+
+
+class GroupCommitTests(unittest.TestCase):
+    """双块（目录块 + 空闲块位图）组提交：CAS、整组驳回、崩溃恢复。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="vol-group-")
+        self.store = BlockStore(self.tmp)
+        self._seed("vol1.dir", b"dir-v1")
+        self._seed("vol1.bitmap", b"bitmap-v1")
+
+    def _seed(self, block_id, data):
+        return self.store.commit(
+            block_id, data, lease_token="t0", host_id="host-a",
+            transaction_id="seed", now=1.0,
+        )
+
+    def _group(self, a: bytes, b: bytes, v_a=1, v_b=1):
+        return [
+            BlockWrite("vol1.dir", v_a, a),
+            BlockWrite("vol1.bitmap", v_b, b),
+        ]
+
+    def _commit(self, writes):
+        return self.store.commit_group(
+            writes, lease_token="t1", host_id="host-a",
+            transaction_id="txg-1", now=2.0,
+        )
+
+    def test_snapshot_read_returns_same_point_versions(self):
+        snapshot = self.store.read_snapshot(["vol1.dir", "vol1.bitmap"])
+        self.assertEqual([v.version for v, _ in snapshot], [1, 1])
+        self.assertEqual([d for _, d in snapshot], [b"dir-v1", b"bitmap-v1"])
+        self.assertEqual(snapshot[0][0].committed_at,
+                         snapshot[1][0].committed_at)
+
+    def test_snapshot_read_requires_existing_distinct_blocks(self):
+        with self.assertRaises(BlocksMissing) as cm:
+            self.store.read_snapshot(["vol1.dir", "vol1.nope"])
+        self.assertEqual(cm.exception.block_ids, ["vol1.nope"])
+        with self.assertRaises(Exception):
+            self.store.read_snapshot(["vol1.dir", "vol1.dir"])
+
+    def test_group_commit_makes_both_blocks_visible_together(self):
+        versions = self._commit(self._group(b"dir-v2", b"bitmap-v2"))
+        self.assertEqual([v.version for v in versions], [2, 2])
+        self.assertEqual(versions[0].group_id, versions[1].group_id)
+        self.assertEqual({v.group_size for v in versions}, {2})
+        snap = self.store.read_snapshot(["vol1.dir", "vol1.bitmap"])
+        self.assertEqual([d for _, d in snap], [b"dir-v2", b"bitmap-v2"])
+
+    def test_any_single_block_conflict_rejects_whole_group(self):
+        # 单块提交改写了 bitmap，使它自读取后版本已变
+        self._seed("vol1.bitmap", b"bitmap-other")
+        with self.assertRaises(BlockConflict) as cm:
+            self._commit(self._group(b"dir-v2", b"bitmap-v2"))
+        self.assertEqual(
+            cm.exception.conflicts,
+            [{"block_id": "vol1.bitmap", "expected_version": 1,
+              "current_version": 2}],
+        )
+        # 两块都保持原样，整组未生效
+        snap = self.store.read_snapshot(["vol1.dir", "vol1.bitmap"])
+        self.assertEqual([v.version for v, _ in snap], [1, 2])
+        self.assertEqual([d for _, d in snap], [b"dir-v1", b"bitmap-other"])
+
+    def test_conflict_reports_all_blocks_that_changed(self):
+        self._seed("vol1.dir", b"dir-other")
+        with self.assertRaises(BlockConflict) as cm:
+            self._commit(self._group(b"dir-v2", b"bitmap-v2", v_a=1, v_b=1))
+        self.assertEqual(
+            [c["block_id"] for c in cm.exception.conflicts],
+            ["vol1.dir"],
+        )
+
+    def test_snapshot_read_never_sees_half_group(self):
+        """并发读期间提交双块组，任何一次快照读都不能读到一新一旧。"""
+        import threading
+        stop = threading.Event()
+        seen = []
+
+        def reader():
+            while not stop.is_set():
+                snap = self.store.read_snapshot(["vol1.dir", "vol1.bitmap"])
+                pairs = [(v.version, d) for v, d in snap]
+                seen.append(pairs)
+
+        t = threading.Thread(target=reader)
+        t.start()
+        try:
+            for i in range(30):
+                self._commit(self._group(
+                    f"dir-{i}".encode(), f"bitmap-{i}".encode(),
+                    v_a=i + 1, v_b=i + 1,
+                ))
+        finally:
+            stop.set()
+            t.join()
+        valid = {(1, b"dir-v1", b"bitmap-v1")} | {
+            (i + 2, f"dir-{i}".encode(), f"bitmap-{i}".encode())
+            for i in range(30)
+        }
+        for snap in seen:
+            self.assertIn(
+                (snap[0][0], snap[0][1], snap[1][1]), valid,
+                f"读到半组状态：{snap}",
+            )
+
+    def test_recovery_rolls_forward_interrupted_group(self):
+        """模拟：意图日志已落盘、只应用了第一块时进程退出，重启后整组可见。"""
+        store = self.store
+        group = self._group(b"dir-v2", b"bitmap-v2")
+        # 手工构造与 commit_group 相同的暂存 + 意图日志，然后只应用第一块
+        group_id = "grp-crash-test"
+        ops = []
+        for index, write in enumerate(group):
+            stage_name = f"{group_id}-{index}.bin"
+            store._write_bytes_sync(
+                os.path.join(store.staging_dir, stage_name), write.data)
+            version = write.expected_version + 1
+            ops.append({
+                "index": index,
+                "block_id": write.block_id,
+                "version": version,
+                "size": len(write.data),
+                "stage": stage_name,
+                "final": f"v{version:06d}",
+                "meta": {
+                    "block_id": write.block_id,
+                    "version": version,
+                    "size": len(write.data),
+                    "lease_token": "t1",
+                    "host_id": "host-a",
+                    "transaction_id": "txg-1",
+                    "committed_at": 2.0,
+                    "group_id": group_id,
+                    "group_size": 2,
+                },
+            })
+        intent = {"group_id": group_id, "transaction_id": "txg-1",
+                  "host_id": "host-a", "lease_token": "t1",
+                  "created_at": 2.0, "group_size": 2, "ops": ops}
+        store._write_json_atomic(
+            os.path.join(store.journal_dir, f"{group_id}.json"), intent)
+        # 中断点：仅应用第一块（第二块尚未可见）
+        store._apply_op_locked(ops[0], intent)
+        before = store.read_snapshot(["vol1.dir", "vol1.bitmap"])
+        self.assertEqual([v.version for v, _ in before], [2, 1])
+
+        # 重启：新的 BlockStore 在构造时自动恢复
+        restarted = BlockStore(self.tmp)
+        self.assertEqual(restarted.recovered_groups, [group_id])
+        snap = restarted.read_snapshot(["vol1.dir", "vol1.bitmap"])
+        self.assertEqual([v.version for v, _ in snap], [2, 2])
+        self.assertEqual([d for _, d in snap], [b"dir-v2", b"bitmap-v2"])
+        self.assertEqual(restarted.pending_intent_count(), 0)
+        self.assertEqual(os.listdir(restarted.staging_dir), [])
+
+    def test_recovery_before_any_op_makes_group_all_or_nothing(self):
+        """只有暂存与意图日志、尚未应用任何块：重启后整组全部生效。"""
+        store = self.store
+        group = self._group(b"dir-v2", b"bitmap-v2")
+        group_id = "grp-untouched"
+        ops = []
+        for index, write in enumerate(group):
+            stage_name = f"{group_id}-{index}.bin"
+            store._write_bytes_sync(
+                os.path.join(store.staging_dir, stage_name), write.data)
+            version = write.expected_version + 1
+            ops.append({
+                "index": index,
+                "block_id": write.block_id,
+                "version": version,
+                "size": len(write.data),
+                "stage": stage_name,
+                "final": f"v{version:06d}",
+                "meta": {
+                    "block_id": write.block_id,
+                    "version": version,
+                    "size": len(write.data),
+                    "lease_token": "t1",
+                    "host_id": "host-a",
+                    "transaction_id": "txg-1",
+                    "committed_at": 2.0,
+                    "group_id": group_id,
+                    "group_size": 2,
+                },
+            })
+        store._write_json_atomic(
+            os.path.join(store.journal_dir, f"{group_id}.json"),
+            {"group_id": group_id, "transaction_id": "txg-1",
+             "host_id": "host-a", "lease_token": "t1",
+             "created_at": 2.0, "group_size": 2, "ops": ops},
+        )
+        restarted = BlockStore(self.tmp)
+        self.assertEqual(restarted.recovered_groups, [group_id])
+        snap = restarted.read_snapshot(["vol1.dir", "vol1.bitmap"])
+        self.assertEqual([d for _, d in snap], [b"dir-v2", b"bitmap-v2"])
+
+    def test_orphan_staging_without_intent_is_discarded(self):
+        """意图日志落盘前退出：重启只能丢弃暂存，卷上保持旧版（全无）。"""
+        orphan = os.path.join(self.store.staging_dir, "grp-orphan-0.bin")
+        self.store._write_bytes_sync(orphan, b"never-visible")
+        restarted = BlockStore(self.tmp)
+        self.assertEqual(restarted.recovered_groups, [])
+        self.assertEqual(os.listdir(restarted.staging_dir), [])
+        snap = restarted.read_snapshot(["vol1.dir", "vol1.bitmap"])
+        self.assertEqual([d for _, d in snap], [b"dir-v1", b"bitmap-v1"])
+
+    def test_apply_failure_rolls_back_whole_group_in_process(self):
+        """提交途中非崩溃的 I/O 错误：整组回滚，本次修改均不生效。"""
+        store = self.store
+        original = store._apply_op_locked
+        calls = {"n": 0}
+
+        def flaky(op, intent):
+            calls["n"] += 1
+            # 让第一块的两次尝试都成功写在了一半，第二块始终失败。
+            if op["block_id"] == "vol1.bitmap":
+                raise OSError("simulated disk error")
+            return original(op, intent)
+
+        store._apply_op_locked = flaky
+        try:
+            with self.assertRaises(Exception):
+                self._commit(self._group(b"dir-v2", b"bitmap-v2"))
+        finally:
+            store._apply_op_locked = original
+        self.assertGreaterEqual(calls["n"], 2)  # 尝试过一次重试
+        # 两点都要满足：卷上无本次修改，且没有残留意图等待重启重做。
+        snap = self.store.read_snapshot(["vol1.dir", "vol1.bitmap"])
+        self.assertEqual([v.version for v, _ in snap], [1, 1])
+        self.assertEqual([d for _, d in snap], [b"dir-v1", b"bitmap-v1"])
+        self.assertEqual(self.store.pending_intent_count(), 0)
+        # 重启也不会把失败组变成生效
+        restarted = BlockStore(self.tmp)
+        self.assertEqual(restarted.recovered_groups, [])
+        snap = restarted.read_snapshot(["vol1.dir", "vol1.bitmap"])
+        self.assertEqual([d for _, d in snap], [b"dir-v1", b"bitmap-v1"])
+
+    def test_recovery_is_idempotent(self):
+        """恢复重复执行不会生成额外版本，已确认的新版重启后仍可读。"""
+        self._commit(self._group(b"dir-v2", b"bitmap-v2"))
+        restarted = BlockStore(self.tmp)
+        snap = restarted.read_snapshot(["vol1.dir", "vol1.bitmap"])
+        self.assertEqual([v.version for v, _ in snap], [2, 2])
+        self.assertEqual([d for _, d in snap], [b"dir-v2", b"bitmap-v2"])
 
 
 if __name__ == "__main__":

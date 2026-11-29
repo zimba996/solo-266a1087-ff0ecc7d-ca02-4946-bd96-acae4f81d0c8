@@ -71,6 +71,17 @@
                padding: 8px 10px; margin-top: 8px; font-size: 12px; }
     .readout pre { margin: 6px 0 0; white-space: pre-wrap; word-break: break-all;
                    font-family: ui-monospace, Menlo, monospace; }
+    .readout .grp { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+                    gap: 10px; }
+    .readout .blk { background: var(--panel2); border: 1px solid var(--line);
+                    border-radius: 8px; padding: 8px 10px; }
+    .readout .blk h4 { margin: 0 0 4px; font-size: 13px; }
+    .conflict { color: var(--err); font-weight: 600; }
+    .blk.conflict { border-color: var(--err); box-shadow: 0 0 0 1px var(--err) inset; }
+    select { background: var(--bg); color: var(--txt); border: 1px solid var(--line);
+             border-radius: 8px; padding: 8px 10px; font-size: 13px; }
+    .k-write-conflict, .k-group-recovered { color: var(--err); }
+    .k-snapshot-read { color: var(--info); }
     .muted { color: var(--mut); }
     .countdown { font-variant-numeric: tabular-nums; font-weight: 600; }
     .countdown.low { color: var(--warn); }
@@ -93,6 +104,34 @@
 <div class="grid">
   <div class="card" id="card-host-a"></div>
   <div class="card" id="card-host-b"></div>
+
+  <div class="card full" id="card-group">
+    <h2>双块更新（模拟虚机创建文件：同时改写目录块与空闲块位图）</h2>
+    <p class="muted" style="margin:0 0 10px;font-size:12px">
+      选择两个不同的<strong>已有块</strong>，一次读出同一时点的内容与版本；
+      再用当前有效写租约提交两块新内容。任一块自读取后被改写（包括被单块提交
+      改写），整组驳回并指出冲突块，本次修改均不生效。
+    </p>
+    <div class="row" style="align-items:flex-end">
+      <div style="flex:1"><label>块 A（目录块）</label>
+        <input id="g-blk-a" value="vol1.dir"></div>
+      <div style="flex:1"><label>块 B（空闲块位图）</label>
+        <input id="g-blk-b" value="vol1.bitmap"></div>
+      <div><label>执行主机</label>
+        <select id="g-host">
+          <option value="host-a">host-a</option>
+          <option value="host-b">host-b</option>
+        </select></div>
+      <button data-act="g-read">① 同一时点读两块</button>
+    </div>
+    <div class="msg" id="g-msg"></div>
+    <div id="g-readout"></div>
+    <div class="row" style="margin-top:10px">
+      <button class="ok" data-act="g-prepare" disabled>② 用当前租约提交双块更新</button>
+      <button class="danger" data-act="g-clear">清空读取结果</button>
+    </div>
+    <div id="g-tx"></div>
+  </div>
 
   <div class="card full">
     <h2>数据卷上的数据块（仅含已确认版本）</h2>
@@ -117,6 +156,8 @@ const TTL = {{ ttl_seconds }};
 let state = null;
 let lastPollLocal = 0;
 const localTokens = { "host-a": "", "host-b": "" };
+// 最近一次「同一时点读两块」的结果，用于把读取到的版本号随新内容提交。
+let groupSnapshot = null;
 
 function api(path, body) {
   return fetch(path, {
@@ -125,7 +166,11 @@ function api(path, body) {
     body: JSON.stringify(body),
   }).then(async r => {
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+    if (!r.ok) {
+      const err = new Error(data.error || ("HTTP " + r.status));
+      err.details = data.details || {};
+      throw err;
+    }
     return data;
   });
 }
@@ -179,6 +224,157 @@ function showMsg(hostId, text, ok) {
   el.className = "msg show " + (ok ? "ok" : "err");
   clearTimeout(el._t);
   el._t = setTimeout(() => el.classList.remove("show"), 6000);
+}
+
+function showGroupMsg(text, ok) {
+  const el = document.getElementById("g-msg");
+  el.textContent = text;
+  el.className = "msg show " + (ok ? "ok" : "err");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 12000);
+}
+
+// ------------------------------------------------------------------ //
+// 双块更新：同一时点读取 -> 用有效租约提交
+// ------------------------------------------------------------------ //
+function groupBlockIds() {
+  return [
+    document.getElementById("g-blk-a").value.trim(),
+    document.getElementById("g-blk-b").value.trim(),
+  ];
+}
+
+async function groupRead() {
+  const ids = groupBlockIds();
+  if (!ids[0] || !ids[1]) return showGroupMsg("请填写两个块 ID", false);
+  if (ids[0] === ids[1]) return showGroupMsg("两个块必须是不同的已有块", false);
+  const box = document.getElementById("g-readout");
+  try {
+    const r = await fetch(
+      "/api/blocks/read-snapshot?block_ids=" +
+        encodeURIComponent(ids[0]) + "," + encodeURIComponent(ids[1]));
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+    groupSnapshot = j;
+    document.getElementById("g-prepare").disabled = false;
+    box.classList.remove("conflict");
+    box.innerHTML = `<div class="readout">
+      <div class="muted">快照 ${esc(j.snapshot_id)} · 两块版本均取自同一时点</div>
+      <div class="grp">${j.blocks.map((b, i) => `
+        <div class="blk" data-block="${esc(b.block_id)}">
+          <h4>块 ${esc(b.block_id)} · v${b.version.version}</h4>
+          <div class="muted">${b.size} 字节 · 写入者 ${esc(b.version.host_id)}
+            ${b.version.group_id ? " · 组 " + esc(b.version.group_id) : ""}</div>
+          <pre>${esc(b.data !== null ? b.data : "(二进制) " + b.data_b64.slice(0, 80) + "…")}</pre>
+          <label>块 ${i === 0 ? "A" : "B"} 新内容</label>
+          <textarea id="g-new-${i}">${esc(b.data !== null ? b.data : "")}</textarea>
+        </div>`).join("")}</div></div>`;
+    box.querySelectorAll("textarea").forEach(t => {
+      t.oninput = () => { document.getElementById("g-prepare").disabled = false; };
+    });
+    showGroupMsg("已读取同一时点的两块内容与版本，修改新内容后提交", true);
+  } catch (e) {
+    groupSnapshot = null;
+    document.getElementById("g-prepare").disabled = true;
+    box.innerHTML = `<div class="readout" style="color:var(--err)">${esc(e.message)}</div>`;
+    showGroupMsg("读取失败：" + e.message, false);
+  }
+  poll();
+}
+
+async function groupPrepare() {
+  if (!groupSnapshot) return showGroupMsg("请先同一时点读取两块", false);
+  const hostId = document.getElementById("g-host").value;
+  const token = localTokens[hostId];
+  if (!token) return showGroupMsg(`主机 ${hostId} 尚未持有租约 token，请先在该主机面板申请`, false);
+  const blocks = groupSnapshot.blocks.map((b, i) => {
+    const ta = document.getElementById("g-new-" + i);
+    return {
+      block_id: b.block_id,
+      expected_version: b.version.version,
+      data: ta ? ta.value : "",
+    };
+  });
+  const txBox = document.getElementById("g-tx");
+  try {
+    const r = await api("/api/writes/prepare-group",
+      { host_id: hostId, lease_token: token, snapshot_id: groupSnapshot.snapshot_id,
+        blocks });
+    const tx = r.transaction;
+    showGroupMsg("双块更新已受理，事务号 " + tx.transaction_id, true);
+    txBox.innerHTML = renderGroupTx(hostId, tx);
+  } catch (e) {
+    showGroupMsg("受理失败：" + e.message, false);
+  }
+  poll();
+}
+
+function renderGroupTx(hostId, tx) {
+  const basis = tx.blocks.map(b =>
+    `${esc(b.block_id)} 基于 v${b.expected_version}`).join(" · ");
+  return `<div class="tx">
+    <div><b>双块更新</b>（${tx.size} 字节）
+      <span class="badge ${tx.state}">${tx.state === "paused" ? "已暂停" : "已受理"}</span></div>
+    <div class="meta">事务 ${esc(tx.transaction_id)}<br>${basis}<br>
+      受理时绑定第 ${tx.lease_epoch} 代租约：${esc(tx.lease_token)}</div>
+    <div class="row" style="margin-top:8px;margin-bottom:0">
+      ${tx.state === "accepted"
+        ? `<button class="warn" onclick="groupTxAction('${hostId}', '${tx.transaction_id}', 'pause')">提交前暂停</button>`
+        : `<button class="ok" onclick="groupTxAction('${hostId}', '${tx.transaction_id}', 'resume')">继续</button>`}
+      <button class="primary" onclick="groupTxAction('${hostId}', '${tx.transaction_id}', 'commit')">提交 commit</button>
+      <button class="danger" onclick="groupTxAction('${hostId}', '${tx.transaction_id}', 'abort')">放弃</button>
+    </div>
+  </div>`;
+}
+
+async function groupTxAction(hostId, txId, act) {
+  const txBox = document.getElementById("g-tx");
+  try {
+    const r = await api(`/api/writes/${txId}/${act}`, { host_id: hostId });
+    if (act === "commit") {
+      const vs = (r.versions || []).map(v => `${v.block_id} → v${v.version}`).join("，");
+      showGroupMsg(`双块更新提交成功（同一组 ${r.group_id}）：${vs}`, true);
+      txBox.innerHTML = "";
+      // 提交后两块已变，旧快照不能再用；要求重新读取。
+      groupSnapshot = null;
+      document.getElementById("g-prepare").disabled = true;
+    } else if (act === "abort") {
+      showGroupMsg("已放弃该双块更新事务", true);
+      txBox.innerHTML = "";
+    } else {
+      showGroupMsg("操作成功：" + act, true);
+      if (state) {
+        const t = state.pending_writes.find(w => w.transaction_id === txId);
+        if (t) txBox.innerHTML = renderGroupTx(hostId, t);
+      }
+    }
+  } catch (e) {
+    const conflicts = (e.details && e.details.conflict_blocks) || [];
+    if (conflicts.length) {
+      const text = conflicts.map(c =>
+        `${c.block_id}（读取时 v${c.expected_version}，当前 v${c.current_version}）`
+      ).join("，");
+      showGroupMsg(`双块更新被整组驳回，冲突块：${text}。本次修改均未生效，请重新读取后再试。`, false);
+      if (groupSnapshot) {
+        groupSnapshot.blocks.forEach(b => {
+          const hit = conflicts.find(c => c.block_id === b.block_id);
+          if (hit) {
+            const node = document.querySelector(
+              `[data-block="${CSS.escape(hit.block_id)}"]`);
+            if (node) node.classList.add("conflict");
+          }
+        });
+      }
+    } else {
+      showGroupMsg("操作被拒：" + e.message, false);
+    }
+    if (state) {
+      const t = state.pending_writes.find(w => w.transaction_id === txId);
+      if (t) txBox.innerHTML = renderGroupTx(hostId, t);
+      else txBox.innerHTML = "";
+    }
+  }
+  poll();
 }
 
 async function acquire(host) {
@@ -278,7 +474,8 @@ function renderTokens() {
 function renderPending() {
   for (const h of HOSTS) {
     const box = document.getElementById("txs-" + h.id);
-    const txs = state.pending_writes.filter(t => t.host_id === h.id);
+    const txs = state.pending_writes.filter(
+      t => t.host_id === h.id && t.kind !== "group");
     if (!txs.length) { box.innerHTML = '<p class="muted" style="font-size:12px">暂无进行中的写入</p>'; continue; }
     box.innerHTML = txs.map(t => `
       <div class="tx">
@@ -296,6 +493,14 @@ function renderPending() {
         </div>
       </div>`).join("");
   }
+  // 双块事务：刷新页面后仍能看到进行中的双块事务；本页已发起的事务
+  // 由其操作函数自行渲染，这里只在双块区为空时补齐展示。
+  const groupBox = document.getElementById("g-tx");
+  const groups = state.pending_writes.filter(t => t.kind === "group");
+  if (groups.length && !groupBox.innerHTML.trim()) {
+    const t = groups[0];
+    groupBox.innerHTML = renderGroupTx(t.host_id, t);
+  }
 }
 
 function renderBlocks() {
@@ -307,7 +512,7 @@ function renderBlocks() {
   body.innerHTML = state.blocks.map(b => `
     <tr><td>${esc(b.block_id)}</td><td>v${b.version}</td><td>${b.size}</td>
     <td>${esc(b.host_id || "-")}</td><td>${esc((b.lease_token || "").match(/e(\\d+)/)?.[1] || "-")}</td>
-    <td>${fmtTime(b.committed_at)}</td></tr>`).join("");
+    <td>${fmtTime(b.committed_at)}${b.group_id ? "<br><span class='muted'>组 " + esc(b.group_id) + "</span>" : ""}</td></tr>`).join("");
 }
 
 function renderLog() {
@@ -329,6 +534,17 @@ async function poll() {
 }
 
 HOSTS.forEach(buildHostCard);
+
+// 双块更新卡的事件绑定
+document.querySelector('[data-act="g-read"]').onclick = groupRead;
+document.querySelector('[data-act="g-prepare"]').onclick = groupPrepare;
+document.querySelector('[data-act="g-clear"]').onclick = () => {
+  groupSnapshot = null;
+  document.getElementById("g-readout").innerHTML = "";
+  document.getElementById("g-tx").innerHTML = "";
+  document.getElementById("g-prepare").disabled = true;
+};
+
 poll();
 setInterval(poll, 1000);
 setInterval(() => { if (state) renderLease(); }, 200);

@@ -298,5 +298,307 @@ class SnapshotReadApiTests(HttpApiTestBase):
         self.assertEqual(sorted(versions), ["v000001", "v000002", "v000003"])
 
 
+class GroupWriteApiTests(HttpApiTestBase):
+    """双块更新：同一时点读 -> 用有效租约提交，任一块冲突整组驳回。"""
+
+    def seed(self, lease_token, block, content):
+        rv = self.prepare("host-a", lease_token, block=block, data=content)
+        self.assertEqual(rv.status_code, 201, rv.data)
+        tx = rv.get_json()["transaction"]
+        rv = self.client.post(
+            f"/api/writes/{tx['transaction_id']}/commit",
+            json={"host_id": "host-a"},
+        )
+        self.assertEqual(rv.status_code, 201, rv.data)
+        return rv.get_json()["version"]
+
+    def snapshot(self, block_a="vol1.dir", block_b="vol1.bitmap"):
+        return self.client.get(
+            "/api/blocks/read-snapshot",
+            query_string={"block_ids": f"{block_a},{block_b}"},
+        )
+
+    def prepare_group(self, host, token, blocks, snapshot_id=None):
+        body = {"host_id": host, "lease_token": token, "blocks": blocks}
+        if snapshot_id:
+            body["snapshot_id"] = snapshot_id
+        return self.client.post("/api/writes/prepare-group", json=body)
+
+    def commit(self, host, tx_id):
+        return self.client.post(
+            f"/api/writes/{tx_id}/commit", json={"host_id": host}
+        )
+
+    def test_snapshot_read_returns_both_blocks_same_point(self):
+        lease = self.acquire("host-a")
+        self.seed(lease["token"], "vol1.dir", "dir-v1")
+        self.seed(lease["token"], "vol1.bitmap", "bitmap-v1")
+        rv = self.snapshot()
+        self.assertEqual(rv.status_code, 200, rv.data)
+        body = rv.get_json()
+        self.assertTrue(body["snapshot_id"])
+        self.assertEqual([b["block_id"] for b in body["blocks"]],
+                         ["vol1.dir", "vol1.bitmap"])
+        self.assertEqual([b["version"]["version"] for b in body["blocks"]],
+                         [1, 1])
+        self.assertEqual([b["data"] for b in body["blocks"]],
+                         ["dir-v1", "bitmap-v1"])
+
+    def test_snapshot_read_rejects_missing_block_and_same_block(self):
+        lease = self.acquire("host-a")
+        self.seed(lease["token"], "vol1.dir", "dir-v1")
+        rv = self.snapshot(block_b="vol1.nope")
+        self.assertEqual(rv.status_code, 404)
+        self.assertEqual(rv.get_json()["details"]["missing_blocks"],
+                         ["vol1.nope"])
+        rv = self.snapshot(block_b="vol1.dir")
+        self.assertEqual(rv.status_code, 400)
+
+    def test_group_commit_writes_both_blocks_together(self):
+        lease = self.acquire("host-a")
+        self.seed(lease["token"], "vol1.dir", "dir-v1")
+        self.seed(lease["token"], "vol1.bitmap", "bitmap-v1")
+
+        snap = self.snapshot().get_json()
+        blocks = [
+            {"block_id": "vol1.dir", "expected_version": 1, "data": "dir-v2"},
+            {"block_id": "vol1.bitmap", "expected_version": 1,
+             "data": "bitmap-v2"},
+        ]
+        rv = self.prepare_group("host-a", lease["token"], blocks,
+                                snap["snapshot_id"])
+        self.assertEqual(rv.status_code, 201, rv.data)
+        tx = rv.get_json()["transaction"]
+        self.assertEqual(tx["kind"], "group")
+        self.assertEqual(tx["snapshot_id"], snap["snapshot_id"])
+
+        # 未提交前两块都还是旧版
+        before = self.snapshot().get_json()
+        self.assertEqual([b["data"] for b in before["blocks"]],
+                         ["dir-v1", "bitmap-v1"])
+
+        rv = self.commit("host-a", tx["transaction_id"])
+        self.assertEqual(rv.status_code, 201, rv.data)
+        body = rv.get_json()
+        self.assertEqual(body["group_id"], body["versions"][0]["group_id"])
+        self.assertEqual({v["version"] for v in body["versions"]}, {2})
+
+        after = self.snapshot().get_json()
+        self.assertEqual([b["data"] for b in after["blocks"]],
+                         ["dir-v2", "bitmap-v2"])
+        self.assertEqual({b["version"]["version"] for b in after["blocks"]},
+                         {2})
+        # 同一组：group_id 相同
+        self.assertEqual(
+            {b["version"]["group_id"] for b in after["blocks"]},
+            {body["group_id"]},
+        )
+
+    def test_single_block_change_after_read_rejects_whole_group(self):
+        lease = self.acquire("host-a")
+        self.seed(lease["token"], "vol1.dir", "dir-v1")
+        self.seed(lease["token"], "vol1.bitmap", "bitmap-v1")
+
+        # 读快照后，别人用单块提交改写了 bitmap（哪怕只是单块提交）
+        snap = self.snapshot().get_json()
+        self.seed(lease["token"], "vol1.bitmap", "bitmap-other")
+
+        blocks = [
+            {"block_id": "vol1.dir", "expected_version": 1, "data": "dir-v2"},
+            {"block_id": "vol1.bitmap", "expected_version": 1,
+             "data": "bitmap-v2"},
+        ]
+        rv = self.prepare_group("host-a", lease["token"], blocks,
+                                snap["snapshot_id"])
+        self.assertEqual(rv.status_code, 201)
+        tx = rv.get_json()["transaction"]
+        rv = self.commit("host-a", tx["transaction_id"])
+        self.assertEqual(rv.status_code, 409, rv.data)
+        details = rv.get_json()["details"]
+        self.assertEqual(
+            [c["block_id"] for c in details["conflict_blocks"]],
+            ["vol1.bitmap"],
+        )
+        self.assertEqual(
+            details["conflict_blocks"][0]["expected_version"], 1)
+        self.assertEqual(details["conflict_blocks"][0]["current_version"], 2)
+
+        # 整组驳回：dir 仍是 v1 的旧内容，本次修改均不生效
+        after = self.snapshot().get_json()
+        self.assertEqual([b["version"]["version"] for b in after["blocks"]],
+                         [1, 2])
+        self.assertEqual([b["data"] for b in after["blocks"]],
+                         ["dir-v1", "bitmap-other"])
+        # 被驳回的事务已终结
+        state = self.client.get("/api/state").get_json()
+        self.assertNotIn(tx["transaction_id"],
+                         [w["transaction_id"] for w in state["pending_writes"]])
+
+    def test_group_commit_requires_valid_lease(self):
+        lease = self.acquire("host-a")
+        self.seed(lease["token"], "vol1.dir", "dir-v1")
+        self.seed(lease["token"], "vol1.bitmap", "bitmap-v1")
+        blocks = [
+            {"block_id": "vol1.dir", "expected_version": 1, "data": "x"},
+            {"block_id": "vol1.bitmap", "expected_version": 1, "data": "y"},
+        ]
+        self.clock.advance(self.ttl + 0.5)
+        rv = self.prepare_group("host-a", lease["token"], blocks)
+        self.assertEqual(rv.status_code, 409)
+        self.assertIn("租约失效", rv.get_json()["error"])
+        after = self.snapshot().get_json()
+        self.assertEqual([b["data"] for b in after["blocks"]],
+                         ["dir-v1", "bitmap-v1"])
+
+    def test_group_commit_fenced_after_takeover(self):
+        lease_a = self.acquire("host-a")
+        self.seed(lease_a["token"], "vol1.dir", "dir-v1")
+        self.seed(lease_a["token"], "vol1.bitmap", "bitmap-v1")
+        blocks = [
+            {"block_id": "vol1.dir", "expected_version": 1, "data": "a-dir"},
+            {"block_id": "vol1.bitmap", "expected_version": 1, "data": "a-bm"},
+        ]
+        rv = self.prepare_group("host-a", lease_a["token"], blocks)
+        tx = rv.get_json()["transaction"]
+
+        self.clock.advance(self.ttl + 0.5)
+        lease_b = self.acquire("host-b")
+        # 接班主机提交它自己的双块组，成功
+        blocks_b = [
+            {"block_id": "vol1.dir", "expected_version": 1, "data": "b-dir"},
+            {"block_id": "vol1.bitmap", "expected_version": 1, "data": "b-bm"},
+        ]
+        rv = self.prepare_group("host-b", lease_b["token"], blocks_b)
+        self.assertEqual(rv.status_code, 201, rv.data)
+        tx_b = rv.get_json()["transaction"]
+        self.assertEqual(self.commit("host-b", tx_b["transaction_id"]).status_code, 201)
+
+        # 旧租约的组事务提交被栅栏拒绝
+        rv = self.commit("host-a", tx["transaction_id"])
+        self.assertEqual(rv.status_code, 409)
+        self.assertIn("租约失效", rv.get_json()["error"])
+        after = self.snapshot().get_json()
+        self.assertEqual([b["data"] for b in after["blocks"]],
+                         ["b-dir", "b-bm"])
+
+    def test_group_requires_two_blocks_and_positive_expected_version(self):
+        lease = self.acquire("host-a")
+        self.seed(lease["token"], "vol1.dir", "dir-v1")
+        self.seed(lease["token"], "vol1.bitmap", "bitmap-v1")
+        rv = self.prepare_group("host-a", lease["token"], [
+            {"block_id": "vol1.dir", "expected_version": 1, "data": "x"},
+        ])
+        self.assertEqual(rv.status_code, 400)
+        rv = self.prepare_group("host-a", lease["token"], [
+            {"block_id": "vol1.dir", "expected_version": 0, "data": "x"},
+            {"block_id": "vol1.bitmap", "expected_version": 1, "data": "y"},
+        ])
+        self.assertEqual(rv.status_code, 400)
+        rv = self.prepare_group("host-a", lease["token"], [
+            {"block_id": "vol1.dir", "expected_version": 1, "data": "x"},
+            {"block_id": "vol1.dir", "expected_version": 1, "data": "y"},
+        ])
+        self.assertEqual(rv.status_code, 400)
+
+    def test_group_rejects_blocks_that_do_not_exist(self):
+        lease = self.acquire("host-a")
+        self.seed(lease["token"], "vol1.dir", "dir-v1")
+        rv = self.prepare_group("host-a", lease["token"], [
+            {"block_id": "vol1.dir", "expected_version": 1, "data": "x"},
+            {"block_id": "vol1.bitmap", "expected_version": 1, "data": "y"},
+        ])
+        self.assertEqual(rv.status_code, 404, rv.data)
+        self.assertEqual(rv.get_json()["details"]["missing_blocks"],
+                         ["vol1.bitmap"])
+
+    def test_restart_after_committed_group_keeps_both_readable(self):
+        lease = self.acquire("host-a")
+        self.seed(lease["token"], "vol1.dir", "dir-v1")
+        self.seed(lease["token"], "vol1.bitmap", "bitmap-v1")
+        blocks = [
+            {"block_id": "vol1.dir", "expected_version": 1, "data": "dir-v2"},
+            {"block_id": "vol1.bitmap", "expected_version": 1,
+             "data": "bitmap-v2"},
+        ]
+        tx = self.prepare_group("host-a", lease["token"], blocks).get_json()[
+            "transaction"]
+        self.assertEqual(self.commit("host-a", tx["transaction_id"]).status_code, 201)
+
+        # 用同一数据目录新建应用实例（模拟服务重启），两块都能读出新版
+        app2 = create_app(data_dir=self.tmp, ttl_seconds=self.ttl,
+                          clock=self.clock)
+        client2 = app2.test_client()
+        rv = client2.get(
+            "/api/blocks/read-snapshot",
+            query_string={"block_ids": "vol1.dir,vol1.bitmap"},
+        )
+        self.assertEqual(rv.status_code, 200, rv.data)
+        body = rv.get_json()
+        self.assertEqual([b["data"] for b in body["blocks"]],
+                         ["dir-v2", "bitmap-v2"])
+        self.assertEqual([b["version"]["version"] for b in body["blocks"]],
+                         [2, 2])
+
+    def test_interrupted_group_rolled_forward_on_restart(self):
+        """模拟写入途中进程退出：意图日志已落盘且只应用了第一块。"""
+        lease = self.acquire("host-a")
+        self.seed(lease["token"], "vol1.dir", "dir-v1")
+        self.seed(lease["token"], "vol1.bitmap", "bitmap-v1")
+
+        store = self.app.extensions.get("volfailover_store")
+        self.assertIsNotNone(store, "应用应暴露存储层以便故障注入")
+        # 构造一个“已写意图、只应用了第一块”的中断现场
+        group_id = "grp-http-crash"
+        writes = [
+            ("vol1.dir", 2, b"dir-v2"),
+            ("vol1.bitmap", 2, b"bitmap-v2"),
+        ]
+        ops = []
+        for index, (block_id, version, data) in enumerate(writes):
+            stage = f"{group_id}-{index}.bin"
+            store._write_bytes_sync(
+                os.path.join(store.staging_dir, stage), data)
+            ops.append({
+                "index": index, "block_id": block_id, "version": version,
+                "size": len(data), "stage": stage,
+                "final": f"v{version:06d}",
+                "meta": {
+                    "block_id": block_id, "version": version,
+                    "size": len(data), "lease_token": lease["token"],
+                    "host_id": "host-a", "transaction_id": "txg-crash",
+                    "committed_at": 3.0, "group_id": group_id,
+                    "group_size": 2,
+                },
+            })
+        intent = {"group_id": group_id, "transaction_id": "txg-crash",
+                  "host_id": "host-a", "lease_token": lease["token"],
+                  "created_at": 3.0, "group_size": 2, "ops": ops}
+        store._write_json_atomic(
+            os.path.join(store.journal_dir, f"{group_id}.json"), intent)
+        store._apply_op_locked(ops[0], intent)
+        # 中断点：dir 已到 v2，bitmap 仍 v1
+        mid = self.snapshot().get_json()
+        self.assertEqual([b["version"]["version"] for b in mid["blocks"]],
+                         [2, 1])
+
+        # 重启：新实例在创建时完成整组恢复
+        app2 = create_app(data_dir=self.tmp, ttl_seconds=self.ttl,
+                          clock=self.clock)
+        client2 = app2.test_client()
+        rv = client2.get(
+            "/api/blocks/read-snapshot",
+            query_string={"block_ids": "vol1.dir,vol1.bitmap"},
+        )
+        body = rv.get_json()
+        self.assertEqual([b["data"] for b in body["blocks"]],
+                         ["dir-v2", "bitmap-v2"])
+        self.assertEqual([b["version"]["version"] for b in body["blocks"]],
+                         [2, 2])
+        state = client2.get("/api/state").get_json()
+        self.assertEqual(state["pending_group_intents"], 0)
+        self.assertTrue(any(e["kind"] == "group-recovered"
+                            for e in state["events"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

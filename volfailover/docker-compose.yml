@@ -10,7 +10,9 @@ services:
       LEASE_TTL_SECONDS: "20"
       VOL_DATA_DIR: "/data"
     volumes:
-      # 模拟的共享数据卷：容器内对块的实际读写落在宿主机 ./data 上
+      # 模拟的共享数据卷：容器内对块的实际读写落在宿主机 ./data 上。
+      # data/blocks/ 是块版本，data/journal/ 是组提交意图日志与暂存；
+      # 容器重启后靠 journal 补齐中断的双块更新（整组全有或全无）。
       - ./data:/data
     restart: unless-stopped
     healthcheck:
