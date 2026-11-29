@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>共享卷接管台 · 独占写租约演示</title>
+  <style>
+    :root {
+      --bg: #0f172a; --panel: #1e293b; --panel2: #273449;
+      --line: #334155; --txt: #e2e8f0; --mut: #94a3b8;
+      --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --info: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 14px/1.5 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+           background: var(--bg); color: var(--txt); }
+    header { padding: 16px 24px; border-bottom: 1px solid var(--line);
+             display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+    header h1 { font-size: 18px; margin: 0; }
+    header .mut { color: var(--mut); font-size: 13px; }
+    .banner { margin: 16px 24px 0; padding: 12px 16px; border-radius: 10px;
+              background: var(--panel); border: 1px solid var(--line);
+              display: flex; gap: 20px; flex-wrap: wrap; align-items: center; }
+    .banner .big { font-size: 16px; font-weight: 600; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+            gap: 16px; padding: 16px 24px; }
+    .card { background: var(--panel); border: 1px solid var(--line);
+            border-radius: 12px; padding: 16px; }
+    .card h2 { margin: 0 0 12px; font-size: 15px; display: flex; justify-content: space-between; }
+    .host-tag { padding: 2px 10px; border-radius: 999px; font-size: 12px; }
+    .host-a { background: #1d4ed8; } .host-b { background: #b45309; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+    button { background: var(--panel2); color: var(--txt); border: 1px solid var(--line);
+             border-radius: 8px; padding: 7px 12px; cursor: pointer; font-size: 13px; }
+    button:hover { border-color: var(--info); }
+    button.primary { background: #1d4ed8; border-color: #2563eb; }
+    button.warn { background: #b45309; border-color: #d97706; }
+    button.danger { background: #b91c1c; border-color: #dc2626; }
+    button.ok { background: #15803d; border-color: #16a34a; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    input, textarea { width: 100%; background: var(--bg); color: var(--txt);
+                      border: 1px solid var(--line); border-radius: 8px;
+                      padding: 8px 10px; font-size: 13px; font-family: inherit; }
+    textarea { min-height: 64px; resize: vertical; }
+    label { display: block; color: var(--mut); font-size: 12px; margin: 8px 0 4px; }
+    .token { font-family: ui-monospace, Menlo, monospace; font-size: 12px;
+             background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+             padding: 6px 8px; word-break: break-all; }
+    .tx { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px;
+          padding: 10px; margin-top: 8px; }
+    .tx .meta { font-size: 12px; color: var(--mut); word-break: break-all; }
+    .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; }
+    .badge.accepted { background: #14532d; color: #bbf7d0; }
+    .badge.paused { background: #78350f; color: #fde68a; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+    th { color: var(--mut); font-weight: 500; }
+    .full { grid-column: 1 / -1; }
+    .log { max-height: 260px; overflow: auto; font-size: 12px; }
+    .log .e { padding: 5px 8px; border-bottom: 1px solid var(--line); display: flex; gap: 10px; }
+    .log .t { color: var(--mut); font-family: ui-monospace, monospace; white-space: nowrap; }
+    .k-lease-acquired, .k-write-committed, .k-lease-renewed { color: var(--ok); }
+    .k-write-fenced, .k-lease-denied, .k-write-denied { color: var(--err); }
+    .k-write-paused, .k-write-aborted { color: var(--warn); }
+    .k-write-prepared, .k-write-resumed, .k-block-read { color: var(--info); }
+    .msg { margin-top: 8px; padding: 8px 10px; border-radius: 8px; font-size: 12px;
+           white-space: pre-wrap; word-break: break-all; display: none; }
+    .msg.show { display: block; }
+    .msg.err { background: #450a0a; border: 1px solid #b91c1c; }
+    .msg.ok { background: #052e16; border: 1px solid #15803d; }
+    .readout { background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+               padding: 8px 10px; margin-top: 8px; font-size: 12px; }
+    .readout pre { margin: 6px 0 0; white-space: pre-wrap; word-break: break-all;
+                   font-family: ui-monospace, Menlo, monospace; }
+    .muted { color: var(--mut); }
+    .countdown { font-variant-numeric: tabular-nums; font-weight: 600; }
+    .countdown.low { color: var(--warn); }
+  </style>
+</head>
+<body>
+<header>
+  <h1>共享卷接管台</h1>
+  <span class="mut">故障迁移演练：两台模拟主机竞争同一数据卷的独占写权（租约 TTL {{ ttl_seconds }} 秒）</span>
+  <span class="mut" id="clock"></span>
+</header>
+
+<div class="banner">
+  <div><span class="muted">当前写权：</span><span class="big" id="lease-holder">无（可申请）</span></div>
+  <div><span class="muted">代次 epoch：</span><span id="lease-epoch">-</span></div>
+  <div><span class="muted">剩余：</span><span class="countdown" id="lease-countdown">-</span></div>
+  <div class="muted" id="lease-hint">租约到期后，接班主机即可申请新代次写权；旧代次的暂停写入会被栅栏拒绝。</div>
+</div>
+
+<div class="grid">
+  <div class="card" id="card-host-a"></div>
+  <div class="card" id="card-host-b"></div>
+
+  <div class="card full">
+    <h2>数据卷上的数据块（仅含已确认版本）</h2>
+    <table>
+      <thead><tr><th>块 ID</th><th>最新版本</th><th>大小</th><th>最后写入主机</th><th>租约代次</th><th>确认时间</th></tr></thead>
+      <tbody id="blocks-body"><tr><td colspan="6" class="muted">暂无已确认数据块</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="card full">
+    <h2>事件日志</h2>
+    <div class="log" id="event-log"></div>
+  </div>
+</div>
+
+<script>
+const HOSTS = [
+  { id: "host-a", label: "原主机 host-a", cls: "host-a" },
+  { id: "host-b", label: "接班主机 host-b", cls: "host-b" },
+];
+const TTL = {{ ttl_seconds }};
+let state = null;
+let lastPollLocal = 0;
+const localTokens = { "host-a": "", "host-b": "" };
+
+function api(path, body) {
+  return fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }).then(async r => {
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || ("HTTP " + r.status));
+    return data;
+  });
+}
+
+function fmtTime(ts) {
+  if (!ts) return "-";
+  return new Date(ts * 1000).toLocaleTimeString("zh-CN", { hour12: false });
+}
+function esc(s) {
+  return String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+}
+
+function buildHostCard(host) {
+  const card = document.getElementById("card-" + host.id);
+  card.innerHTML = `
+    <h2><span class="host-tag ${host.cls}">${esc(host.label)}</span></h2>
+    <div class="row">
+      <button class="primary" data-act="acquire">申请独占写权</button>
+      <button data-act="renew">续租（token 不变）</button>
+    </div>
+    <label>本机当前持有的租约 token</label>
+    <div class="token" id="tok-${host.id}">（空）</div>
+    <div class="msg" id="msg-${host.id}"></div>
+
+    <h2 style="margin-top:16px">写入数据块（两阶段：受理 → 暂停/继续 → 提交）</h2>
+    <label>数据块 ID</label>
+    <input id="blk-${host.id}" value="vol1.block0" placeholder="例如 vol1.block0">
+    <label>数据内容（文本）</label>
+    <textarea id="data-${host.id}" placeholder="要写入数据块的完整内容"></textarea>
+    <div class="row" style="margin-top:8px">
+      <button class="ok" data-act="prepare">受理写入（prepare）</button>
+    </div>
+    <div id="txs-${host.id}"></div>
+
+    <h2 style="margin-top:16px">读取数据块（只返回读取开始时最新确认版）</h2>
+    <div class="row">
+      <input id="rblk-${host.id}" value="vol1.block0" style="flex:1">
+      <button data-act="read">读块</button>
+    </div>
+    <div id="read-${host.id}"></div>
+  `;
+  card.querySelector('[data-act="acquire"]').onclick = () => acquire(host);
+  card.querySelector('[data-act="renew"]').onclick = () => renew(host);
+  card.querySelector('[data-act="prepare"]').onclick = () => prepare(host);
+  card.querySelector('[data-act="read"]').onclick = () => readBlock(host);
+}
+
+function showMsg(hostId, text, ok) {
+  const el = document.getElementById("msg-" + hostId);
+  el.textContent = text;
+  el.className = "msg show " + (ok ? "ok" : "err");
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove("show"), 6000);
+}
+
+async function acquire(host) {
+  try {
+    const r = await api("/api/lease/acquire", { host_id: host.id });
+    localTokens[host.id] = r.lease.token;
+    showMsg(host.id, `已领到第 ${r.lease.epoch} 代写权，TTL ${TTL}s`, true);
+  } catch (e) { showMsg(host.id, "申请失败：" + e.message, false); }
+  poll();
+}
+async function renew(host) {
+  if (!localTokens[host.id]) return showMsg(host.id, "本机没有可续租的 token", false);
+  try {
+    const r = await api("/api/lease/renew",
+      { host_id: host.id, lease_token: localTokens[host.id] });
+    localTokens[host.id] = r.lease.token;
+    showMsg(host.id, "续租成功，token 保持不变", true);
+  } catch (e) { showMsg(host.id, "续租失败：" + e.message, false); }
+  poll();
+}
+async function prepare(host) {
+  if (!localTokens[host.id]) return showMsg(host.id, "请先申请独占写权", false);
+  const block_id = document.getElementById("blk-" + host.id).value.trim();
+  const data = document.getElementById("data-" + host.id).value;
+  try {
+    const r = await api("/api/writes/prepare",
+      { host_id: host.id, lease_token: localTokens[host.id], block_id, data });
+    showMsg(host.id, "写入已受理，事务号 " + r.transaction.transaction_id, true);
+  } catch (e) { showMsg(host.id, "受理失败：" + e.message, false); }
+  poll();
+}
+async function txAction(host, txId, act) {
+  try {
+    const r = await api(`/api/writes/${txId}/${act}`, { host_id: host.id });
+    if (act === "commit") {
+      showMsg(host.id, `提交成功，块生成 v${r.version.version}`, true);
+    } else {
+      showMsg(host.id, "操作成功：" + act, true);
+    }
+  } catch (e) { showMsg(host.id, "操作被拒：" + e.message, false); }
+  poll();
+}
+async function readBlock(host) {
+  const block_id = document.getElementById("rblk-" + host.id).value.trim();
+  const box = document.getElementById("read-" + host.id);
+  try {
+    const r = await fetch(`/api/blocks/${encodeURIComponent(block_id)}/read`);
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error);
+    const epoch = (j.version.lease_token || "").match(/e(\d+)/)?.[1] || "?";
+    box.innerHTML = `<div class="readout">
+      读取到版本 <b>v${j.version.version}</b>（${j.size} 字节，写入者 ${esc(j.version.host_id)}，
+      第 ${epoch} 代租约确认于 ${fmtTime(j.version.committed_at)}）
+      <pre>${esc(j.data !== null ? j.data : "(二进制) " + j.data_b64.slice(0, 80) + "…")}</pre></div>`;
+  } catch (e) {
+    box.innerHTML = `<div class="readout" style="color:var(--err)">${esc(e.message)}</div>`;
+  }
+  poll();
+}
+
+function renderLease() {
+  const holder = document.getElementById("lease-holder");
+  const epochEl = document.getElementById("lease-epoch");
+  const cd = document.getElementById("lease-countdown");
+  const cur = state.lease.current;
+  if (!cur) {
+    holder.textContent = "无（任意主机可申请）";
+    epochEl.textContent = state.lease.epoch || "-";
+    cd.textContent = "-";
+    cd.classList.remove("low");
+    return;
+  }
+  holder.textContent = cur.host_id;
+  epochEl.textContent = cur.epoch;
+  // 用本地时间修正轮询间隔内的倒计时（服务端时间为秒，本地漂移也换算成秒）
+  const drift = (Date.now() - lastPollLocal) / 1000;
+  const remain = Math.max(0, cur.expires_at - state.server_time - drift);
+  cd.textContent = remain.toFixed(1) + " s";
+  cd.classList.toggle("low", remain < 5);
+}
+
+function renderTokens() {
+  for (const h of HOSTS) {
+    const el = document.getElementById("tok-" + h.id);
+    const cur = state.lease.current;
+    if (localTokens[h.id]) {
+      const mine = cur && cur.token === localTokens[h.id];
+      el.textContent = localTokens[h.id] + (mine ? "  ✅ 当前有效" : "  ⛔ 已失效（被新代次取代或已过期）");
+      el.style.color = mine ? "var(--ok)" : "var(--err)";
+    } else {
+      el.textContent = "（空）";
+      el.style.color = "var(--mut)";
+    }
+  }
+}
+
+function renderPending() {
+  for (const h of HOSTS) {
+    const box = document.getElementById("txs-" + h.id);
+    const txs = state.pending_writes.filter(t => t.host_id === h.id);
+    if (!txs.length) { box.innerHTML = '<p class="muted" style="font-size:12px">暂无进行中的写入</p>'; continue; }
+    box.innerHTML = txs.map(t => `
+      <div class="tx">
+        <div><b>${esc(t.block_id)}</b>（${t.size} 字节）
+          <span class="badge ${t.state}">${t.state === "paused" ? "已暂停" : "已受理"}</span></div>
+        <div class="meta">事务 ${esc(t.transaction_id)}<br>
+          受理时绑定第 ${t.lease_epoch} 代租约：${esc(t.lease_token)}<br>
+          受理时间 ${fmtTime(t.prepared_at)}</div>
+        <div class="row" style="margin-top:8px;margin-bottom:0">
+          ${t.state === "accepted"
+            ? `<button class="warn" onclick="txAction('${h.id}', '${t.transaction_id}', 'pause')">提交前暂停</button>`
+            : `<button class="ok" onclick="txAction('${h.id}', '${t.transaction_id}', 'resume')">继续</button>`}
+          <button class="primary" onclick="txAction('${h.id}', '${t.transaction_id}', 'commit')">提交 commit</button>
+          <button class="danger" onclick="txAction('${h.id}', '${t.transaction_id}', 'abort')">放弃</button>
+        </div>
+      </div>`).join("");
+  }
+}
+
+function renderBlocks() {
+  const body = document.getElementById("blocks-body");
+  if (!state.blocks.length) {
+    body.innerHTML = '<tr><td colspan="6" class="muted">暂无已确认数据块</td></tr>';
+    return;
+  }
+  body.innerHTML = state.blocks.map(b => `
+    <tr><td>${esc(b.block_id)}</td><td>v${b.version}</td><td>${b.size}</td>
+    <td>${esc(b.host_id || "-")}</td><td>${esc((b.lease_token || "").match(/e(\\d+)/)?.[1] || "-")}</td>
+    <td>${fmtTime(b.committed_at)}</td></tr>`).join("");
+}
+
+function renderLog() {
+  const el = document.getElementById("event-log");
+  el.innerHTML = state.events.map(e => `
+    <div class="e"><span class="t">${fmtTime(e.time)}</span>
+      <span class="k-${esc(e.kind)}">${esc(e.message)}</span></div>`).join("");
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/state");
+    state = await r.json();
+    lastPollLocal = Date.now();
+    document.getElementById("clock").textContent =
+      "服务端时间 " + fmtTime(state.server_time);
+    renderLease(); renderTokens(); renderPending(); renderBlocks(); renderLog();
+  } catch (e) { /* 轮询失败静默，下一秒重试 */ }
+}
+
+HOSTS.forEach(buildHostCard);
+poll();
+setInterval(poll, 1000);
+setInterval(() => { if (state) renderLease(); }, 200);
+</script>
+</body>
+</html>

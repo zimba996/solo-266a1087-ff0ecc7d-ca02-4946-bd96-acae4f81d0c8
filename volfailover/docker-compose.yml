@@ -1,0 +1,20 @@
+services:
+  volfailover:
+    build: .
+    image: volfailover:latest
+    container_name: volfailover
+    ports:
+      - "8000:8000"
+    environment:
+      # 租约有效期（秒）。演示场景设短一点，便于观察到期接管。
+      LEASE_TTL_SECONDS: "20"
+      VOL_DATA_DIR: "/data"
+    volumes:
+      # 模拟的共享数据卷：容器内对块的实际读写落在宿主机 ./data 上
+      - ./data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
